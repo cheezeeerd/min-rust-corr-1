@@ -7,7 +7,8 @@ use crate::error::Result;
 use crate::layout::{CorrOutput, PackedOutput, PairResult, RowBlock};
 use crate::methods::{Covariates, MethodVisitor, check_pvalues, visit};
 use crate::options::{Method, NanPolicy, PvalueSpec};
-use ndarray::{Array2, ArrayView1, ArrayView2};
+use crate::prep::validity::to_contiguous;
+use ndarray::{Array2, ArrayView1, ArrayView2, Axis};
 
 mod exec;
 mod pair;
@@ -154,13 +155,15 @@ impl Correlator {
             });
         }
         let pv = pair::PairV { x, y, policy: self.nan_policy, pvalues: self.pvalues };
-        let both = ndarray::stack![ndarray::Axis(0), ArrayView1::from(x), ArrayView1::from(y)];
-        self.check_covariates(&[both.view()])?;
+        let parts = [x, y].map(|v| ArrayView1::from(v).insert_axis(Axis(0)));
+        self.check_covariates(&parts)?;
         let cov = self.cov(x.len());
-        match prepare::proportional(&self.method, &[both.view()]).and_then(|t| t.into_iter().next()) {
+        match prepare::proportional(&self.method, &parts) {
             Some(t) => {
-                let (tx, ty) = (t.row(0).to_vec(), t.row(1).to_vec());
-                visit(&self.method, cov, pair::PairV { x: &tx, y: &ty, ..pv })
+                let (mut tx, mut ty) = (Vec::new(), Vec::new());
+                let x = to_contiguous(t[0].row(0), &mut tx);
+                let y = to_contiguous(t[1].row(0), &mut ty);
+                visit(&self.method, cov, pair::PairV { x, y, ..pv })
             }
             None => visit(&self.method, cov, pv),
         }
@@ -172,8 +175,10 @@ impl Correlator {
 
     /// Covariate adjustment cannot drop observations per pair.
     fn check_covariates(&self, parts: &[ArrayView2<'_, f64>]) -> Result<()> {
-        let missing = parts.iter().any(|p| crate::prep::validity::first_nonfinite(*p).is_some());
-        if self.covariates.is_some() && self.nan_policy == NanPolicy::PairwiseComplete && missing {
+        if self.covariates.is_some()
+            && self.nan_policy == NanPolicy::PairwiseComplete
+            && parts.iter().any(|p| crate::prep::validity::first_nonfinite(*p).is_some())
+        {
             return Err(crate::CorrError::Unsupported(
                 "covariates with missing values: use the propagate or error NaN policy".into(),
             ));

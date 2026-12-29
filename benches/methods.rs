@@ -35,5 +35,18 @@ fn bench(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench);
+fn pairs(c: &mut Criterion) {
+    let mut g = c.benchmark_group("pair");
+    let corr = Correlator::new(Method::Pearson);
+    for cols in [77, 4096] {
+        let rows = data(2, cols);
+        let (x, y) = (rows.row(0).to_vec(), rows.row(1).to_vec());
+        g.bench_function(BenchmarkId::new("pearson", cols), |b| {
+            b.iter(|| black_box(corr.pair(&x, &y).unwrap()))
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(benches, bench, pairs);
 criterion_main!(benches);

@@ -162,6 +162,36 @@ fn nan_policies() {
 }
 
 #[test]
+fn pair_applies_the_nan_policy_in_row_order() {
+    let x = [1.0, 2.0, 3.0, f64::NAN];
+    let y = [f64::INFINITY, 4.0, 2.0, 1.0];
+    let c = Correlator::new(Method::Pearson).pvalues(PvalueSpec::Analytic);
+    let strict = c.clone().nan_policy(NanPolicy::Error);
+    assert!(matches!(strict.pair(&x, &y), Err(CorrError::NonFinite { row: 0, col: 3 })));
+    assert!(matches!(strict.pair(&x[..3], &y[..3]), Err(CorrError::NonFinite { row: 1, col: 0 })));
+    let prop = c.clone().nan_policy(NanPolicy::Propagate).pair(&x, &y).unwrap();
+    assert!(prop.corr.is_nan() && prop.pvalue.unwrap().is_nan());
+    assert_eq!(prop.n_eff, 4);
+    let pair = c.pair(&x, &y).unwrap();
+    assert_eq!(pair.n_eff, 2);
+    assert_eq!(pair.corr, c.pair(&x[1..3], &y[1..3]).unwrap().corr);
+}
+
+#[test]
+fn pair_uses_both_rows_for_clr_before_filtering() {
+    let x = [1.0, 2.0, 0.0, 8.0];
+    let y = [5.0, 1.0, 3.0, 2.0];
+    let c = Correlator::new(Method::Proportionality(ProportionalityParams::default()));
+    let pair = c.pair(&x, &y).unwrap();
+    assert_eq!(pair.n_eff, 3);
+    assert!((pair.corr + 1.0).abs() < 1e-14);
+    assert!(matches!(
+        c.nan_policy(NanPolicy::Error).pair(&x, &y),
+        Err(CorrError::NonFinite { row: 0, col: 2 })
+    ));
+}
+
+#[test]
 fn shape_errors_never_panic() {
     let a = Array2::<f64>::zeros((3, 5));
     let b = Array2::<f64>::zeros((2, 4));

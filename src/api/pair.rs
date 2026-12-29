@@ -10,6 +10,9 @@ use crate::prep::RowStatus;
 use crate::prep::rank::{Sorted, sort_order};
 use crate::prep::validity::gather_common;
 use ndarray::ArrayView1;
+use std::borrow::Cow;
+
+type Values<'a> = (Cow<'a, [f64]>, Cow<'a, [f64]>);
 
 pub struct PairV<'a> {
     pub x: &'a [f64],
@@ -20,7 +23,7 @@ pub struct PairV<'a> {
 
 impl PairV<'_> {
     /// Apply the NaN policy; `None` means the result is NaN (Propagate).
-    fn gather(&self) -> Result<Option<(Vec<f64>, Vec<f64>)>> {
+    fn gather(&self) -> Result<Option<Values<'_>>> {
         if self.x.len() != self.y.len() {
             return Err(CorrError::ShapeMismatch {
                 what: "vector length",
@@ -31,22 +34,21 @@ impl PairV<'_> {
         if self.x.is_empty() {
             return Err(CorrError::Empty { what: "vectors" });
         }
-        let bad = |v: &[f64]| v.iter().position(|a| !a.is_finite());
+        let missing = [self.x, self.y]
+            .into_iter()
+            .enumerate()
+            .find_map(|(row, v)| v.iter().position(|a| !a.is_finite()).map(|col| (row, col)));
+        let Some((row, col)) = missing else {
+            return Ok(Some((Cow::Borrowed(self.x), Cow::Borrowed(self.y))));
+        };
         match self.policy {
-            NanPolicy::Error => {
-                if let Some(col) = bad(self.x) {
-                    return Err(CorrError::NonFinite { row: 0, col });
-                }
-                if let Some(col) = bad(self.y) {
-                    return Err(CorrError::NonFinite { row: 1, col });
-                }
-            }
-            NanPolicy::Propagate if bad(self.x).is_some() || bad(self.y).is_some() => return Ok(None),
-            _ => {}
+            NanPolicy::Error => return Err(CorrError::NonFinite { row, col }),
+            NanPolicy::Propagate => return Ok(None),
+            NanPolicy::PairwiseComplete => {}
         }
         let (mut gx, mut gy) = (Vec::new(), Vec::new());
         gather_common(ArrayView1::from(self.x), ArrayView1::from(self.y), &mut gx, &mut gy);
-        Ok(Some((gx, gy)))
+        Ok(Some((Cow::Owned(gx), Cow::Owned(gy))))
     }
 
     fn nan(&self) -> PairResult {
