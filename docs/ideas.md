@@ -11,5 +11,3 @@
 - GPU Gram kernel.
 - AVX-512 VPOPCNTDQ for the Kendall bitsets (needs Rust ≥ 1.89): 1.5–2× over
   AVX2 in a stand-alone test.
-- Bicor with missing values: median and MAD from the row order, without
-  selection per pair.

@@ -22,6 +22,8 @@ pub struct GramSide<'a> {
     z: Array2<f64>,
     sq: Vec<f64>,
     state: Vec<RowState>,
+    /// Incomplete rows with enough observations to use their order.
+    sortable: usize,
     /// Every row is complete and non-degenerate.
     all_clean: bool,
     /// Rows for masked sums (Pearson with missing values only).
@@ -34,7 +36,8 @@ impl<'a> GramSide<'a> {
         let mut state = row_states(data, policy)?;
         let m = data.ncols();
         let mut z = Array2::<f64>::zeros((data.nrows(), t.width(m)));
-        z.axis_iter_mut(Axis(0)).into_par_iter().zip(state.par_iter_mut()).enumerate().for_each_init(
+        let rows = z.axis_iter_mut(Axis(0)).into_par_iter().zip(state.par_iter_mut()).enumerate();
+        let counts = rows.map_init(
             || (T::Scratch::default(), Vec::new(), Vec::new()),
             |(s, buf, tmp), (i, (mut zrow, st))| {
                 let row = data.row(i);
@@ -54,11 +57,13 @@ impl<'a> GramSide<'a> {
                     *st = RowState::Dead;
                     zrow.fill(0.0);
                 }
+                usize::from(t.uses_order() && *st == RowState::Missing && buf.len() >= t.order_threshold())
             },
         );
+        let sortable = counts.sum();
         let sq = z.rows().into_iter().map(|r| r.dot(&r)).collect();
         let all_clean = state.iter().all(|s| *s == RowState::Clean);
-        let mut side = Self { data, z, sq, state, all_clean, masked: Vec::new() };
+        let mut side = Self { data, z, sq, state, sortable, all_clean, masked: Vec::new() };
         if t.is_pearson() && side.state.contains(&RowState::Missing) {
             side.prepare_masked();
         }
@@ -106,9 +111,12 @@ impl<'a, T: RowTransform> GramEngine<'a, T> {
         let pairs = a.n_rows() * b.as_ref().map_or(a.n_rows() / 2, GramSide::n_rows);
         let n = t.t_obs(a.data.ncols()).filter(|_| with_p);
         let ptable = n.and_then(|n| CorrTTable::new(n, pairs));
-        let missing = |s: &GramSide<'a>| s.state.contains(&RowState::Missing);
-        let orders = (t.uses_order() && (missing(&a) || b.as_ref().is_some_and(missing)))
-            .then(|| (RowOrders::new(a.data), b.as_ref().map(|b| RowOrders::new(b.data))));
+        let min = t.order_threshold();
+        let other = b.as_ref().unwrap_or(&a);
+        let orders = (t.uses_order()
+            && a.n_rows().min(other.n_rows()) >= min
+            && a.sortable.max(other.sortable) >= min.max(1))
+        .then(|| (RowOrders::new(a.data), b.as_ref().map(|b| RowOrders::new(b.data))));
         Self { t, a, b, ptable, orders }
     }
 
@@ -154,7 +162,7 @@ impl<'a, T: RowTransform> GramEngine<'a, T> {
         let n = s.common.values().0.len();
         s.tx.resize(self.t.width(n), 0.0);
         s.ty.resize(self.t.width(n), 0.0);
-        let ok = if let Some((oa, ob)) = &self.orders {
+        let ok = if let Some((oa, ob)) = self.orders.as_ref().filter(|_| n >= self.t.order_threshold()) {
             let (x, y) = s.common.sorted(oa.row(i), ob.as_ref().unwrap_or(oa).row(j));
             self.t.transform_sorted(x, &mut s.tx, &mut s.inner) == RowStatus::Ok
                 && self.t.transform_sorted(y, &mut s.ty, &mut s.inner) == RowStatus::Ok

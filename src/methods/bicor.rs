@@ -16,6 +16,7 @@
 use crate::engine::RowTransform;
 use crate::options::{BicorParams, MadZeroFallback};
 use crate::prep::RowStatus;
+use crate::prep::rank::Sorted;
 use crate::prep::select::{median, quantile};
 use crate::prep::standardize::{center_unit_norm, scale_unit_norm};
 
@@ -45,6 +46,50 @@ impl RowTransform for Bicor {
         let med = median(tmp);
         tmp.iter_mut().zip(x).for_each(|(t, &v)| *t = (v - med).abs());
         let mad = median(tmp);
+        self.finish(x, out, med, mad, |p| {
+            tmp.clear();
+            tmp.extend_from_slice(x);
+            (quantile(tmp, p), quantile(tmp, 1.0 - p))
+        })
+    }
+
+    fn uses_order(&self) -> bool {
+        true
+    }
+
+    fn order_threshold(&self) -> usize {
+        // A few per-pair selections cost less than sorting every row.
+        16
+    }
+
+    fn transform_sorted(&self, x: Sorted<'_>, out: &mut [f64], tmp: &mut Vec<f64>) -> RowStatus {
+        if x.x.len() < 2 {
+            return self.transform(x.x, out, tmp);
+        }
+        let mut med = ordered_quantile(x, 0.5);
+        if !med.is_finite() {
+            return self.transform(x.x, out, tmp);
+        }
+        // Selection orders -0.0 before +0.0. The shared row order breaks
+        // zero ties by observation, so restore the sign of an odd median.
+        if med == 0.0 && x.x.len() % 2 == 1 {
+            let negative = x.x.iter().filter(|v| v.is_sign_negative()).count();
+            med = if negative > x.x.len() / 2 { -0.0 } else { 0.0 };
+        }
+        let mad = ordered_mad(x, med);
+        self.finish(x.x, out, med, mad, |p| (ordered_quantile(x, p), ordered_quantile(x, 1.0 - p)))
+    }
+}
+
+impl Bicor {
+    fn finish(
+        &self,
+        x: &[f64],
+        out: &mut [f64],
+        med: f64,
+        mad: f64,
+        quantiles: impl FnOnce(f64) -> (f64, f64),
+    ) -> RowStatus {
         if !(mad > 0.0) {
             return match self.params.mad_zero_fallback {
                 MadZeroFallback::Pearson => center_unit_norm(x, out),
@@ -54,7 +99,14 @@ impl RowTransform for Bicor {
                 }
             };
         }
-        let (lo, hi) = self.side_scales(x, med, 9.0 * mad, tmp);
+        let base = 9.0 * mad;
+        let p = self.params.max_p_outliers;
+        let (lo, hi) = if p >= 1.0 {
+            (base, base)
+        } else {
+            let (q_lo, q_hi) = quantiles(p);
+            (base.max(2.0 * (med - q_lo)), base.max(2.0 * (q_hi - med)))
+        };
         for (o, &v) in out.iter_mut().zip(x) {
             let d = v - med;
             let u = d / if d < 0.0 { lo } else { hi };
@@ -65,24 +117,82 @@ impl RowTransform for Bicor {
     }
 }
 
-impl Bicor {
-    /// Scales below and above the median (both 9·mad unless widened).
-    fn side_scales(&self, x: &[f64], med: f64, base: f64, tmp: &mut Vec<f64>) -> (f64, f64) {
-        let p = self.params.max_p_outliers;
-        if p >= 1.0 {
-            return (base, base);
-        }
-        tmp.clear();
-        tmp.extend_from_slice(x);
-        let q_lo = quantile(tmp, p);
-        let q_hi = quantile(tmp, 1.0 - p);
-        (base.max(2.0 * (med - q_lo)), base.max(2.0 * (q_hi - med)))
+/// Type 7, with the same interpolation as the selection path.
+fn ordered_quantile(row: Sorted<'_>, p: f64) -> f64 {
+    if !(0.0..=1.0).contains(&p) {
+        return f64::NAN;
     }
+    let h = (row.x.len() - 1) as f64 * p;
+    let i = h as usize;
+    let low = row.x[row.order[i] as usize];
+    let fraction = h - i as f64;
+    if fraction == 0.0 { low } else { low + fraction * (row.x[row.order[i + 1] as usize] - low) }
+}
+
+/// Absolute deviations form two ascending sequences when read outwards
+/// from the median. Split their lower half without materialising either.
+fn ordered_mad(row: Sorted<'_>, med: f64) -> f64 {
+    let n = row.x.len();
+    let mid = n / 2;
+    let left = |k: usize| (row.x[row.order[mid - 1 - k] as usize] - med).abs();
+    let right = |k: usize| (row.x[row.order[mid + k] as usize] - med).abs();
+
+    // Take i from the left and count - i from the right. If the next
+    // left value is smaller than the last chosen right value, take more.
+    let count = n.div_ceil(2);
+    let (mut lo, mut hi) = (0, mid);
+    while lo < hi {
+        let i = (lo + hi) / 2;
+        if left(i) < right(count - i - 1) {
+            lo = i + 1;
+        } else {
+            hi = i;
+        }
+    }
+    let (i, j) = (lo, count - lo);
+    let low = match (i, j) {
+        (0, _) => right(j - 1),
+        (_, 0) => left(i - 1),
+        _ => left(i - 1).max(right(j - 1)),
+    };
+    if n % 2 == 1 {
+        return low;
+    }
+    let high = match (i, j) {
+        (0, _) => left(0),
+        (_, 0) => right(0),
+        _ => left(i).min(right(j)),
+    };
+    low + 0.5 * (high - low)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_transform_matches_selection_with_ties_and_signed_zeros() {
+        let values = [-2.0, -0.0, 0.0, 1.0, 5.0];
+        let (mut tmp, mut order) = (Vec::new(), Vec::new());
+        for n in 2..=6 {
+            let mut x = vec![0.0; n];
+            for mut pattern in 0..values.len().pow(n as u32) {
+                for v in &mut x {
+                    *v = values[pattern % values.len()];
+                    pattern /= values.len();
+                }
+                crate::prep::rank::sort_order(&x, &mut order);
+                let sorted = Sorted { x: &x, order: &order };
+                for max_p_outliers in [1.0, 0.1] {
+                    let t = Bicor::new(BicorParams { max_p_outliers, ..Default::default() });
+                    let (mut a, mut b) = ([0.0; 6], [0.0; 6]);
+                    let expected = t.transform(&x, &mut a[..n], &mut tmp);
+                    assert_eq!(t.transform_sorted(sorted, &mut b[..n], &mut tmp), expected);
+                    assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "{x:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn outlier_is_downweighted() {

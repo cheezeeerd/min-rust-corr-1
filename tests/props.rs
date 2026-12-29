@@ -12,6 +12,24 @@ fn tied_vec(n: usize) -> impl Strategy<Value = Vec<f64>> {
     prop::collection::vec((0..6i32).prop_map(f64::from), n)
 }
 
+#[test]
+fn bicor_with_missing_values_matches_individual_pairs() {
+    let x = Array2::from_shape_fn((24, 77), |(i, j)| {
+        if (i + j) % 13 == 0 { f64::NAN } else { ((i + 7) * (j + 3) % 29) as f64 }
+    });
+    let params = mincorr::BicorParams { max_p_outliers: 0.1, ..Default::default() };
+    let c = Correlator::new(Method::Bicor(params)).pvalues(PvalueSpec::Analytic);
+    let m = c.full(x.view()).unwrap();
+    let p = m.pvalues.unwrap();
+    for (i, a) in x.rows().into_iter().enumerate() {
+        for (j, b) in x.rows().into_iter().enumerate().take(i) {
+            let pair = c.pair(a.as_slice().unwrap(), b.as_slice().unwrap()).unwrap();
+            assert_eq!(m.corr[[i, j]].to_bits(), pair.corr.to_bits());
+            assert_eq!(p[[i, j]].to_bits(), pair.pvalue.unwrap().to_bits());
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 

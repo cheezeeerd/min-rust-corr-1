@@ -32,6 +32,12 @@ fn bench(c: &mut Criterion) {
             });
         }
     }
+    let mut x = data(400, 200);
+    x.mapv_inplace(|v| if v < 0.03 { f64::NAN } else { v });
+    let bicor = Correlator::new(Method::from_name("bicor").unwrap());
+    g.bench_with_input(BenchmarkId::new("bicor_3pct_missing", "400x200"), &x, |b, x| {
+        b.iter(|| black_box(bicor.full(x.view()).unwrap()))
+    });
     g.finish();
 }
 

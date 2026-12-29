@@ -23,7 +23,10 @@ Pearson/Spearman/Gaussian rank/bicor/ρp, prepared-once rows for
 Kendall/hellcor/ξ/dcor). Only pairs that
 touch a row with missing values take a per-pair path, which reuses the
 method's own row transform/kernel on the gathered observations; rows are sorted
-once and each pair's order is derived from that. Pearson instead uses sums over
+once and each pair's order is derived from that. For bicor the median and
+outlier quantiles come from this order. The absolute deviations on either side
+of the median are already sorted when read outwards. Small inputs and short
+overlaps use direct selection. Pearson instead uses sums over
 masked rows, falling back to gathered values where cancellation would cost
 digits (agreement within a few 1e-15).
 

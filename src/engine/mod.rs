@@ -43,6 +43,12 @@ pub trait RowTransform: Sync {
         false
     }
 
+    /// Reuse row orders with at least this many incomplete rows
+    /// of this length, and this many common observations per pair.
+    fn order_threshold(&self) -> usize {
+        0
+    }
+
     /// [`Self::transform`] with the sort order already known; must be
     /// implemented when [`Self::uses_order`] returns true.
     fn transform_sorted(&self, x: Sorted<'_>, out: &mut [f64], s: &mut Self::Scratch) -> RowStatus {
